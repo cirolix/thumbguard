@@ -44,8 +44,10 @@
 #define LOG_LINE_MAX 512
 
 /* Private but stable for many years: returns the responsible process of an XPC
- * child. Should it ever disappear, only linking fails, never the running code. */
-extern int responsibility_get_pid_responsible_for_pid(pid_t);
+ * child. Weak-linked so that an installed binary keeps running (without kills)
+ * if a future macOS removes it. */
+extern int responsibility_get_pid_responsible_for_pid(pid_t)
+    __attribute__((weak_import));
 
 #define TG_VERSION "1.0"
 
@@ -69,6 +71,7 @@ typedef struct {
     uint64_t stamp;       /* mach_absolute_time of that sample */
     int cls;
     int strikes;
+    int grace;            /* one tick before suspending in block mode */
     int seen;
     time_t frozen_at;
     char label[LABEL_LEN];
@@ -172,6 +175,24 @@ static void logmsg(const char *fmt, ...)
     }
 }
 
+/* --------------------------------------------------- Private API availability */
+
+static int private_api_available(void)
+{
+    return responsibility_get_pid_responsible_for_pid != NULL;
+}
+
+static int responsible_pid_of(pid_t pid)
+{
+    if (!private_api_available()) {
+        static int warned;
+        if (!warned++)
+            logmsg("WARN  private responsibility API unavailable; no kills");
+        return 0;
+    }
+    return responsibility_get_pid_responsible_for_pid(pid);
+}
+
 /* --------------------------------------------------------- Process inspection */
 
 static const char *basename_of(const char *p)
@@ -235,7 +256,7 @@ static int classify(pid_t pid, pid_t ppid, const char *path,
         return CLS_INNOCENT;
 
     /* Render process: decide by its responsible process. */
-    pid_t rpid = responsibility_get_pid_responsible_for_pid(pid);
+    pid_t rpid = (pid_t)responsible_pid_of(pid);
     if (rpid <= 0)
         return CLS_UNKNOWN;             /* not set yet - try again next tick */
     if (rpid == pid)
@@ -359,8 +380,33 @@ static uint64_t cpu_time_of(pid_t pid)
     return pti.pti_total_user + pti.pti_total_system;
 }
 
+/* A PID may be recycled between the sysctl snapshot and the signal. Re-read
+ * its start time immediately before touching it. */
+static int64_t starttime_of(pid_t pid)
+{
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    struct kinfo_proc kp;
+    size_t len = sizeof(kp);
+
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) < 0 || len != sizeof(kp))
+        return 0;
+    return (int64_t)kp.kp_proc.p_starttime.tv_sec * 1000000 +
+           kp.kp_proc.p_starttime.tv_usec;
+}
+
+static int still_same(const track_t *t)
+{
+    int64_t started = starttime_of(t->pid);
+    return started > 0 && started == t->started;
+}
+
 static void do_kill(track_t *t, const char *why, double pct)
 {
+    if (!still_same(t)) {
+        t->cls = CLS_INNOCENT;
+        t->strikes = 0;
+        return;
+    }
     if (opt_dry_run) {
         logmsg("DRY-RUN would kill PID %d (%s) - %s, %.0f %% CPU",
                t->pid, t->label, why, pct);
@@ -384,6 +430,11 @@ static void do_kill(track_t *t, const char *why, double pct)
  * next one a second later. After a short hold time it is removed. */
 static void do_freeze(track_t *t, const char *why)
 {
+    if (!still_same(t)) {
+        t->cls = CLS_INNOCENT;
+        t->strikes = 0;
+        return;
+    }
     if (opt_dry_run) {
         logmsg("DRY-RUN would suspend PID %d (%s) - %s", t->pid, t->label, why);
         t->cls = CLS_INNOCENT;  /* report each process only once */
@@ -405,8 +456,8 @@ static void release_frozen(void)
 {
     int n = 0;
     for (int i = 0; i < g_track_n; i++) {
-        if (g_track[i].cls == CLS_FROZEN) {
-            kill(g_track[i].pid, SIGKILL);
+        if (g_track[i].cls == CLS_FROZEN && !opt_dry_run &&
+            still_same(&g_track[i]) && kill(g_track[i].pid, SIGKILL) == 0) {
             n++;
         }
     }
@@ -463,10 +514,17 @@ static void scan(void)
 
         if (t->cls == CLS_FROZEN) {
             if (now - t->frozen_at >= opt_freeze_secs) {
-                kill(pid, SIGKILL);
-                g_kills++;
-                logmsg("KILL    PID %-6d %-40s after %ds hold time",
-                       pid, t->label, opt_freeze_secs);
+                int64_t started = starttime_of(pid);
+                if (started > 0 && started == t->started) {
+                    if (opt_dry_run) {
+                        logmsg("DRY-RUN would kill PID %d (%s) after %ds hold time",
+                               pid, t->label, opt_freeze_secs);
+                    } else if (kill(pid, SIGKILL) == 0) {
+                        g_kills++;
+                        logmsg("KILL    PID %-6d %-40s after %ds hold time",
+                               pid, t->label, opt_freeze_secs);
+                    }
+                }
                 t->cls = CLS_INNOCENT;
             }
             continue;
@@ -484,10 +542,17 @@ static void scan(void)
             /* Already suspended without us doing it: leftover from an earlier
              * run that was killed hard. Clear it out. */
             if (p->p_stat == SSTOP) {
-                kill(pid, SIGKILL);
-                g_kills++;
-                logmsg("KILL    PID %-6d %-40s leftover, was suspended",
-                       pid, t->label);
+                int64_t started = starttime_of(pid);
+                if (started > 0 && started == t->started) {
+                    if (opt_dry_run) {
+                        logmsg("DRY-RUN would kill PID %d (%s) leftover, was suspended",
+                               pid, t->label);
+                    } else if (kill(pid, SIGKILL) == 0) {
+                        g_kills++;
+                        logmsg("KILL    PID %-6d %-40s leftover, was suspended",
+                               pid, t->label);
+                    }
+                }
                 t->cls = CLS_INNOCENT;
                 continue;
             }
@@ -495,6 +560,12 @@ static void scan(void)
 
         /* From here on: confirmed target. */
         if (opt_block_mode || is_blocked(t->label, now)) {
+            /* One tick of grace: an orphaned WebContent can be a Safari tab
+             * in transition. Confirm the verdict before suspending it. */
+            if (!t->grace) {
+                t->grace = 1;
+                continue;
+            }
             do_freeze(t, opt_block_mode ? "block mode" : "blocked");
             continue;
         }
@@ -731,6 +802,11 @@ int main(int argc, char **argv)
 
     if (want_status)
         return cmd_status();
+
+    if (!private_api_available()) {
+        opt_dry_run = 1;        /* no reliable classification -> never kill */
+        logmsg("WARN  private responsibility API unavailable; monitor-only, no kills");
+    }
 
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
