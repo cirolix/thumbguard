@@ -8,6 +8,7 @@
 #   ./install.sh --cpu=70 --strikes=5
 
 set -euo pipefail
+umask 077
 
 LABEL="local.thumbguard"
 BIN_DIR="$HOME/.local/bin"
@@ -24,7 +25,12 @@ xml_escape() {
 }
 
 echo "==> Building"
-cc -O2 -Wall -Wextra -o "$SRC_DIR/thumbguard" "$SRC_DIR/thumbguard.c"
+CC="${CC:-$(command -v cc || true)}"
+case "$CC" in
+  /*) ;;
+  *) echo "Aviso: CC no es ruta absoluta: $CC" >&2 ;;
+esac
+"$CC" -O2 -Wall -Wextra -o "$SRC_DIR/thumbguard" "$SRC_DIR/thumbguard.c"
 
 # Reject typos now - otherwise the service would keep restarting in vain.
 "$SRC_DIR/thumbguard" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} --version >/dev/null
@@ -64,6 +70,7 @@ EOF
 </plist>
 EOF
 } > "$PLIST"
+chmod 600 "$PLIST"
 
 launchctl bootstrap "gui/$UID" "$PLIST"
 
