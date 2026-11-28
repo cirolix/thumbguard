@@ -26,6 +26,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <signal.h>
@@ -38,6 +39,9 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+
+#define LOG_TAIL_LINES 12
+#define LOG_LINE_MAX 512
 
 /* Private but stable for many years: returns the responsible process of an XPC
  * child. Should it ever disappear, only linking fails, never the running code. */
@@ -111,11 +115,32 @@ static long g_kills;
 static void log_rotate(const char *path)
 {
     struct stat st;
-    if (stat(path, &st) == 0 && st.st_size > 256 * 1024) {
+    /* Never rotate through a symlink: rename() would move the link target. */
+    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size > 256 * 1024) {
         char old[PATH_MAX];
         snprintf(old, sizeof(old), "%s.1", path);
         rename(path, old);
     }
+}
+
+/* Append without following a symlink and only to a regular file owned by us. */
+static FILE *log_open(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return NULL;
+
+    struct stat st;
+    FILE *f = NULL;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid()) {
+        f = fdopen(fd, "a");
+        if (f)
+            fd = -1;        /* ownership transferred to the stream */
+    }
+    if (fd >= 0)
+        close(fd);
+    return f;
 }
 
 static void logmsg(const char *fmt, ...)
@@ -139,7 +164,7 @@ static void logmsg(const char *fmt, ...)
     }
     if (opt_log[0]) {
         log_rotate(opt_log);
-        FILE *f = fopen(opt_log, "a");
+        FILE *f = log_open(opt_log);
         if (f) {
             fputs(line, f);
             fclose(f);
@@ -532,6 +557,37 @@ static const char *service_state(void)
     return running ? "running" : "loaded but not running - check the log";
 }
 
+/* Read the tail directly instead of handing a path to a shell: --log and HOME
+ * are user-controlled and a single quote would break out of a quoted command. */
+static int print_recent_log(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+
+    char ring[LOG_TAIL_LINES][LOG_LINE_MAX];
+    char line[LOG_LINE_MAX];
+    int n = 0, next = 0;
+
+    while (fgets(line, sizeof(line), f)) {
+        strlcpy(ring[next], line, sizeof(ring[next]));
+        next = (next + 1) % LOG_TAIL_LINES;
+        if (n < LOG_TAIL_LINES)
+            n++;
+    }
+    fclose(f);
+
+    for (int i = 0; i < n; i++) {
+        int idx = (n < LOG_TAIL_LINES) ? i : (next + i) % LOG_TAIL_LINES;
+        fputs("  ", stdout);
+        fputs(ring[idx], stdout);
+        size_t len = strlen(ring[idx]);
+        if (len && ring[idx][len - 1] != '\n')
+            putchar('\n');
+    }
+    return 0;
+}
+
 static int cmd_status(void)
 {
     /* Unbuffered so output of the helpers we invoke appears in the right order. */
@@ -597,9 +653,7 @@ static int cmd_status(void)
     struct stat lst;
     if (opt_log[0] && stat(opt_log, &lst) == 0 && lst.st_size > 0) {
         printf("\nRecent log entries from %s:\n", opt_log);
-        char cmd[PATH_MAX + 64];
-        snprintf(cmd, sizeof(cmd), "tail -n 12 '%s' | sed 's/^/  /'", opt_log);
-        if (system(cmd) != 0)
+        if (print_recent_log(opt_log) != 0)
             printf("  (not readable)\n");
     }
     return 0;
