@@ -275,10 +275,32 @@ open in Finder's gallery or icon view — that is the usual trigger.
 
 Working out “which process requested this renderer” relies on
 `responsibility_get_pid_responsible_for_pid()`. The function is undocumented
-but has been stable across many macOS releases. Should it disappear in a future
-version, compilation fails — the running service never misbehaves silently.
+but has been stable across many macOS releases. It is weak-linked: if a future
+version removes it, a fresh build still succeeds and an already installed
+binary logs a warning and continues in monitor-only mode (`--dry-run`
+semantics, no kills) instead of looping in `KeepAlive`. After a major macOS
+upgrade, check `thumbguard --status` and the log.
 
 Tested on macOS 26 Tahoe and macOS 27, Apple Silicon.
+
+## Source provenance
+
+- Reviewed commit: `c2b8e1f4dec4283c524d8e3a9bba158c3a6565ac`
+- SHA-256 of `thumbguard.c` **at that commit**: `61c4b1adf9dd9920fdbdfd9ec7982437873c26ceb2049d37a120d30206b76d7e`
+- SHA-256 of the hardened working tree below (uncommitted): `8fdeec62bd1cfdfff9b1c39758e648bd27dec1e142edcf4db4b84b7f3153e884`
+
+The binary is built locally from that source; nothing is downloaded and no
+`sudo` is used. To verify the reviewed version before compiling:
+
+```sh
+git show c2b8e1f4dec4283c524d8e3a9bba158c3a6565ac:thumbguard.c | shasum -a 256
+# must match the value above
+./install.sh --dry-run         # check classification before touching processes
+```
+
+Review the diff before every `git pull`. The checksum above applies to the
+reviewed commit only — recompute it for any newer version (including these
+local hardening changes, which are not part of that commit).
 
 ## License
 
