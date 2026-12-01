@@ -275,10 +275,20 @@ open in Finder's gallery or icon view — that is the usual trigger.
 
 Working out “which process requested this renderer” relies on
 `responsibility_get_pid_responsible_for_pid()`. The function is undocumented
-but has been stable across many macOS releases. Should it disappear in a future
-version, compilation fails — the running service never misbehaves silently.
+but has been stable across many macOS releases. It is weak-linked: should a
+future version remove it, an already installed binary keeps running, logs a
+warning and stops monitoring WebContent render processes — the thumbnail
+extensions themselves are still watched. A fresh build fails at link time in
+that case. After a major macOS upgrade, check `thumbguard --status` and the log.
 
 Tested on macOS 26 Tahoe and macOS 27, Apple Silicon.
+
+## Credits
+
+Thanks to [@keincarrillo](https://github.com/keincarrillo) for the security
+review behind the hardening in this version: revalidating a process before
+signaling it, honoring `--dry-run` on every kill path, reading the log tail
+without a shell, and the weak-link fallback.
 
 ## License
 

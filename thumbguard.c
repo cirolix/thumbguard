@@ -71,7 +71,6 @@ typedef struct {
     uint64_t stamp;       /* mach_absolute_time of that sample */
     int cls;
     int strikes;
-    int grace;            /* one tick before suspending in block mode */
     int seen;
     time_t frozen_at;
     char label[LABEL_LEN];
@@ -131,8 +130,14 @@ static void log_rotate(const char *path)
 static FILE *log_open(const char *path)
 {
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
-    if (fd < 0)
+    if (fd < 0) {
+        /* A symlinked log would otherwise go quiet without any hint. */
+        static int warned;
+        if (errno == ELOOP && !warned++)
+            fprintf(stderr, "thumbguard: %s is a symlink - not logging to it\n",
+                    path);
         return NULL;
+    }
 
     struct stat st;
     FILE *f = NULL;
@@ -180,17 +185,6 @@ static void logmsg(const char *fmt, ...)
 static int private_api_available(void)
 {
     return responsibility_get_pid_responsible_for_pid != NULL;
-}
-
-static int responsible_pid_of(pid_t pid)
-{
-    if (!private_api_available()) {
-        static int warned;
-        if (!warned++)
-            logmsg("WARN  private responsibility API unavailable; no kills");
-        return 0;
-    }
-    return responsibility_get_pid_responsible_for_pid(pid);
 }
 
 /* --------------------------------------------------------- Process inspection */
@@ -255,8 +249,12 @@ static int classify(pid_t pid, pid_t ppid, const char *path,
     if (strstr(path, "com.apple.WebKit.WebContent") == NULL)
         return CLS_INNOCENT;
 
-    /* Render process: decide by its responsible process. */
-    pid_t rpid = (pid_t)responsible_pid_of(pid);
+    /* Render process: decide by its responsible process. Without the private
+     * API there is no telling a thumbnail renderer from a Safari tab, so render
+     * processes are left alone. Thumbnail extensions above are unaffected. */
+    if (!private_api_available())
+        return CLS_INNOCENT;
+    pid_t rpid = responsibility_get_pid_responsible_for_pid(pid);
     if (rpid <= 0)
         return CLS_UNKNOWN;             /* not set yet - try again next tick */
     if (rpid == pid)
@@ -514,8 +512,7 @@ static void scan(void)
 
         if (t->cls == CLS_FROZEN) {
             if (now - t->frozen_at >= opt_freeze_secs) {
-                int64_t started = starttime_of(pid);
-                if (started > 0 && started == t->started) {
+                if (still_same(t)) {
                     if (opt_dry_run) {
                         logmsg("DRY-RUN would kill PID %d (%s) after %ds hold time",
                                pid, t->label, opt_freeze_secs);
@@ -542,8 +539,7 @@ static void scan(void)
             /* Already suspended without us doing it: leftover from an earlier
              * run that was killed hard. Clear it out. */
             if (p->p_stat == SSTOP) {
-                int64_t started = starttime_of(pid);
-                if (started > 0 && started == t->started) {
+                if (still_same(t)) {
                     if (opt_dry_run) {
                         logmsg("DRY-RUN would kill PID %d (%s) leftover, was suspended",
                                pid, t->label);
@@ -560,12 +556,6 @@ static void scan(void)
 
         /* From here on: confirmed target. */
         if (opt_block_mode || is_blocked(t->label, now)) {
-            /* One tick of grace: an orphaned WebContent can be a Safari tab
-             * in transition. Confirm the verdict before suspending it. */
-            if (!t->grace) {
-                t->grace = 1;
-                continue;
-            }
             do_freeze(t, opt_block_mode ? "block mode" : "blocked");
             continue;
         }
@@ -803,14 +793,13 @@ int main(int argc, char **argv)
     if (want_status)
         return cmd_status();
 
-    if (!private_api_available()) {
-        opt_dry_run = 1;        /* no reliable classification -> never kill */
-        logmsg("WARN  private responsibility API unavailable; monitor-only, no kills");
-    }
-
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
+
+    if (!private_api_available())
+        logmsg("WARN    responsibility API missing on this macOS - WebContent "
+               "render processes are not monitored");
 
     logmsg("Start (version %s, tick %d ms, threshold %.0f %%, %d ticks%s%s)",
            TG_VERSION, opt_interval_ms, opt_cpu_pct, opt_strikes,
