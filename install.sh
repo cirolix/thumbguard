@@ -25,12 +25,11 @@ xml_escape() {
 }
 
 echo "==> Building"
-CC="${CC:-$(command -v cc || true)}"
-case "$CC" in
-  /*) ;;
-  *) echo "Aviso: CC no es ruta absoluta: $CC" >&2 ;;
-esac
-"$CC" -O2 -Wall -Wextra -o "$SRC_DIR/thumbguard" "$SRC_DIR/thumbguard.c"
+if ! command -v cc >/dev/null; then
+    echo "No C compiler found. Install the Xcode Command Line Tools: xcode-select --install" >&2
+    exit 1
+fi
+cc -O2 -Wall -Wextra -o "$SRC_DIR/thumbguard" "$SRC_DIR/thumbguard.c"
 
 # Reject typos now - otherwise the service would keep restarting in vain.
 "$SRC_DIR/thumbguard" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} --version >/dev/null
